@@ -47,19 +47,56 @@ COGNITO_CLIENT_ID = "13h6pombjhla0drs0pl4q4cu56"
 # This must match your installed Granola version.
 # To find your version: Open Granola → Menu → About Granola
 # If the API returns "Unsupported client", update this value.
-CLIENT_VERSION = "6.377.0"
+CLIENT_VERSION = "6.491.0"
 
 
 def load_auth():
-    """Load authentication tokens from supabase.json"""
+    """Load authentication tokens from supabase.json
+
+    Supports both legacy Cognito tokens and newer WorkOS tokens.
+    """
     with open(SUPABASE_PATH) as f:
         data = json.load(f)
+
+    # Try WorkOS tokens first (newer auth system)
+    if 'workos_tokens' in data:
+        workos = json.loads(data.get('workos_tokens', '{}'))
+        return {
+            'access_token': workos.get('access_token', ''),
+            'refresh_token': workos.get('refresh_token', ''),
+            'obtained_at': workos.get('obtained_at', 0),
+            'auth_type': 'workos'
+        }
+
+    # Fall back to Cognito tokens (legacy)
     cognito = json.loads(data.get('cognito_tokens', '{}'))
     return {
         'access_token': cognito.get('access_token', ''),
         'refresh_token': cognito.get('refresh_token', ''),
-        'obtained_at': cognito.get('obtained_at', 0)
+        'obtained_at': cognito.get('obtained_at', 0),
+        'auth_type': 'cognito'
     }
+
+
+def check_workos_token_valid(access_token):
+    """Check if a WorkOS JWT token is still valid by examining its expiry.
+
+    Returns (is_valid, minutes_remaining) tuple.
+    """
+    import base64
+    try:
+        parts = access_token.split('.')
+        if len(parts) != 3:
+            return False, 0
+        # Add padding if needed for base64 decoding
+        payload = parts[1] + '=' * (4 - len(parts[1]) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(payload))
+        exp = decoded.get('exp', 0)
+        now = int(time.time())
+        remaining_minutes = (exp - now) // 60
+        return exp > now, remaining_minutes
+    except Exception:
+        return False, 0
 
 
 def refresh_cognito_token(refresh_token):
@@ -203,19 +240,37 @@ def main():
     print(f"Output directory: {OUTPUT_DIR}")
     print()
 
-    # Load auth and refresh token
+    # Load auth and get token
     print("Loading authentication...")
     auth = load_auth()
-    if not auth['refresh_token']:
-        print("ERROR: No refresh token found. Make sure Granola is logged in.")
-        sys.exit(1)
+    auth_type = auth.get('auth_type', 'cognito')
+    print(f"Auth type: {auth_type}")
 
-    print("Refreshing access token...")
-    token = refresh_cognito_token(auth['refresh_token'])
-    if not token:
-        print("ERROR: Failed to refresh token. Try logging in to Granola again.")
-        sys.exit(1)
-    print(f"Token refreshed: {token[:40]}...")
+    if auth_type == 'workos':
+        # WorkOS: use access token directly if valid
+        token = auth.get('access_token', '')
+        if not token:
+            print("ERROR: No access token found. Make sure Granola is logged in.")
+            sys.exit(1)
+
+        is_valid, remaining = check_workos_token_valid(token)
+        if not is_valid:
+            print("ERROR: WorkOS token has expired. Please open Granola to refresh your session.")
+            sys.exit(1)
+        print(f"WorkOS token valid for {remaining} more minutes")
+        print(f"Token: {token[:40]}...")
+    else:
+        # Cognito: refresh the token
+        if not auth['refresh_token']:
+            print("ERROR: No refresh token found. Make sure Granola is logged in.")
+            sys.exit(1)
+
+        print("Refreshing access token...")
+        token = refresh_cognito_token(auth['refresh_token'])
+        if not token:
+            print("ERROR: Failed to refresh token. Try logging in to Granola again.")
+            sys.exit(1)
+        print(f"Token refreshed: {token[:40]}...")
     print()
 
     # Load cache
